@@ -1,0 +1,39 @@
+bundle:
+  name: fraud_detection_training
+
+variables:
+  catalog:
+    description: Unity Catalog catalog name
+    default: users
+  schema:
+    description: Unity Catalog schema name
+    default: manffred_calvosanchez
+
+resources:
+  jobs:
+    train_fraud_model:
+      name: "fraud_detection_train"
+      tasks:
+        - task_key: train
+          notebook_task:
+            notebook_path: ./notebooks/train_fraud_model.py
+          environment_key: default
+      environments:
+        - environment_key: default
+          spec:
+            client: "1"
+
+targets:
+  dev:
+    mode: development
+    default: true
+
+  staging:
+    mode: production
+    workspace:
+      root_path: /Shared/.bundle/${bundle.name}/staging
+
+  production:
+    mode: production
+    workspace:
+      root_path: /Shared/.bundle/${bundle.name}/production

@@ -1,0 +1,174 @@
+name: Train, Download Model & Build Docker Image
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+env:
+  IMAGE_NAME: fraud-detection-server
+  DATABRICKS_HOST: ${{ secrets.DATABRICKS_HOST }}
+  DATABRICKS_TOKEN: ${{ secrets.DATABRICKS_TOKEN }}
+  BUNDLE_TARGET: production
+
+jobs:
+  train:
+    name: Deploy Bundle & Run Training Job
+    runs-on: ubuntu-latest
+    outputs:
+      model_name: ${{ steps.task_values.outputs.model_name }}
+      model_version: ${{ steps.task_values.outputs.model_version }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install Databricks CLI
+        uses: databricks/setup-cli@main
+
+      - name: Validate bundle
+        run: databricks bundle validate --target $BUNDLE_TARGET
+
+      - name: Deploy bundle
+        run: databricks bundle deploy --target $BUNDLE_TARGET
+
+      - name: Run training job and wait for completion
+        id: run_job
+        run: |
+          RUN_OUTPUT=$(databricks bundle run train_fraud_model --target $BUNDLE_TARGET 2>&1)
+          echo "$RUN_OUTPUT"
+
+          # Extract the run ID from the output
+          RUN_URL=$(echo "$RUN_OUTPUT" | grep -oP 'https://[^\s]+#job/\d+/run/\d+' | head -1)
+          RUN_ID=$(echo "$RUN_OUTPUT" | grep -oP 'Run URL:.*run/\K\d+' | head -1)
+
+          if [ -z "$RUN_ID" ]; then
+            # Fallback: extract run_id from JSON output if present
+            RUN_ID=$(echo "$RUN_OUTPUT" | grep -oP '"run_id":\s*\K\d+' | head -1)
+          fi
+
+          echo "run_id=$RUN_ID" >> "$GITHUB_OUTPUT"
+          echo "Training job run ID: $RUN_ID"
+
+      - name: Extract task values from job run
+        id: task_values
+        run: |
+          RUN_ID="${{ steps.run_job.outputs.run_id }}"
+
+          # Fetch run details to get the task run
+          RUN_DETAILS=$(databricks jobs get-run "$RUN_ID" --output json)
+
+          # Get the task run_id for the 'train' task
+          TASK_RUN_ID=$(echo "$RUN_DETAILS" | python3 -c "
+          import sys, json
+          run = json.load(sys.stdin)
+          for task in run.get('tasks', []):
+              if task.get('task_key') == 'train':
+                  print(task['run_id'])
+                  break
+          ")
+
+          # Retrieve task values
+          MODEL_NAME=$(databricks jobs get-run-output "$TASK_RUN_ID" --output json | python3 -c "
+          import sys, json
+          output = json.load(sys.stdin)
+          task_values = output.get('metadata', {}).get('run', {}).get('task', {}).get('notebook_task', {}).get('task_values', [])
+          # Also check the run_output field
+          if not task_values:
+              task_values = output.get('task_values', [])
+          for tv in task_values:
+              if tv.get('key') == 'model_name':
+                  print(tv['value'])
+                  break
+          ")
+
+          MODEL_VERSION=$(databricks jobs get-run-output "$TASK_RUN_ID" --output json | python3 -c "
+          import sys, json
+          output = json.load(sys.stdin)
+          task_values = output.get('metadata', {}).get('run', {}).get('task', {}).get('notebook_task', {}).get('task_values', [])
+          if not task_values:
+              task_values = output.get('task_values', [])
+          for tv in task_values:
+              if tv.get('key') == 'model_version':
+                  print(tv['value'])
+                  break
+          ")
+
+          echo "model_name=$MODEL_NAME" >> "$GITHUB_OUTPUT"
+          echo "model_version=$MODEL_VERSION" >> "$GITHUB_OUTPUT"
+          echo "Model: $MODEL_NAME version $MODEL_VERSION"
+
+  download:
+    name: Download Model from UC
+    needs: train
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install mlflow databricks-sdk
+
+      - name: Download model from Databricks UC
+        run: |
+          echo "Downloading ${{ needs.train.outputs.model_name }} version ${{ needs.train.outputs.model_version }}"
+          python scripts/download_model.py \
+            --model-name "${{ needs.train.outputs.model_name }}" \
+            --version "${{ needs.train.outputs.model_version }}" \
+            --output-dir model
+
+      - name: Verify model artifacts exist
+        run: |
+          echo "Model artifacts:"
+          ls -la model/
+          test -f model/MLmodel || (echo "MLmodel file not found" && exit 1)
+
+      - name: Upload model artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: model-artifacts
+          path: model/
+          retention-days: 1
+
+  build-and-push:
+    name: Build & Push Docker Image to ACR
+    needs: [train, download]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Download model artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: model-artifacts
+          path: model/
+
+      - name: Verify model directory
+        run: ls -la model/
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to Azure Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ secrets.ACR_LOGIN_SERVER }}
+          username: ${{ secrets.ACR_USERNAME }}
+          password: ${{ secrets.ACR_PASSWORD }}
+
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: |
+            ${{ secrets.ACR_LOGIN_SERVER }}/${{ env.IMAGE_NAME }}:${{ needs.train.outputs.model_version }}
+            ${{ secrets.ACR_LOGIN_SERVER }}/${{ env.IMAGE_NAME }}:${{ github.sha }}
+            ${{ secrets.ACR_LOGIN_SERVER }}/${{ env.IMAGE_NAME }}:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
