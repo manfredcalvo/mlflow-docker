@@ -9,7 +9,7 @@ env:
   IMAGE_NAME: fraud-detection-server
   DATABRICKS_HOST: ${{ secrets.DATABRICKS_HOST }}
   DATABRICKS_TOKEN: ${{ secrets.DATABRICKS_TOKEN }}
-  BUNDLE_TARGET: production
+  BUNDLE_TARGET: dev
 
 jobs:
   train:
