@@ -2,7 +2,7 @@
 
 # COMMAND ----------
 
-# MAGIC %pip install xgboost mlflow
+# MAGIC %pip install -r ../scripts/requirements.txt
 # MAGIC %restart_python
 
 # COMMAND ----------
