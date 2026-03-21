@@ -34,64 +34,15 @@ jobs:
       - name: Run training job and wait for completion
         id: run_job
         run: |
-          RUN_OUTPUT=$(databricks bundle run train_fraud_model --target $BUNDLE_TARGET 2>&1)
-          echo "$RUN_OUTPUT"
+          databricks bundle run train_fraud_model --target $BUNDLE_TARGET --output json > job_output.json
+          cat job_output.json
 
-          # Extract the run ID from the output
-          RUN_URL=$(echo "$RUN_OUTPUT" | grep -oP 'https://[^\s]+#job/\d+/run/\d+' | head -1)
-          RUN_ID=$(echo "$RUN_OUTPUT" | grep -oP 'Run URL:.*run/\K\d+' | head -1)
-
-          if [ -z "$RUN_ID" ]; then
-            # Fallback: extract run_id from JSON output if present
-            RUN_ID=$(echo "$RUN_OUTPUT" | grep -oP '"run_id":\s*\K\d+' | head -1)
-          fi
-
-          echo "run_id=$RUN_ID" >> "$GITHUB_OUTPUT"
-          echo "Training job run ID: $RUN_ID"
-
-      - name: Extract task values from job run
+      - name: Extract model name and version from task values
         id: task_values
         run: |
-          RUN_ID="${{ steps.run_job.outputs.run_id }}"
-
-          # Fetch run details to get the task run
-          RUN_DETAILS=$(databricks jobs get-run "$RUN_ID" --output json)
-
-          # Get the task run_id for the 'train' task
-          TASK_RUN_ID=$(echo "$RUN_DETAILS" | python3 -c "
-          import sys, json
-          run = json.load(sys.stdin)
-          for task in run.get('tasks', []):
-              if task.get('task_key') == 'train':
-                  print(task['run_id'])
-                  break
-          ")
-
-          # Retrieve task values
-          MODEL_NAME=$(databricks jobs get-run-output "$TASK_RUN_ID" --output json | python3 -c "
-          import sys, json
-          output = json.load(sys.stdin)
-          task_values = output.get('metadata', {}).get('run', {}).get('task', {}).get('notebook_task', {}).get('task_values', [])
-          # Also check the run_output field
-          if not task_values:
-              task_values = output.get('task_values', [])
-          for tv in task_values:
-              if tv.get('key') == 'model_name':
-                  print(tv['value'])
-                  break
-          ")
-
-          MODEL_VERSION=$(databricks jobs get-run-output "$TASK_RUN_ID" --output json | python3 -c "
-          import sys, json
-          output = json.load(sys.stdin)
-          task_values = output.get('metadata', {}).get('run', {}).get('task', {}).get('notebook_task', {}).get('task_values', [])
-          if not task_values:
-              task_values = output.get('task_values', [])
-          for tv in task_values:
-              if tv.get('key') == 'model_version':
-                  print(tv['value'])
-                  break
-          ")
+          TASK_OUTPUT=$(jq -r '.task_outputs[] | select(.TaskKey == "train") | .Output.result' job_output.json)
+          MODEL_NAME=$(echo "$TASK_OUTPUT" | jq -r '.model_name')
+          MODEL_VERSION=$(echo "$TASK_OUTPUT" | jq -r '.model_version')
 
           echo "model_name=$MODEL_NAME" >> "$GITHUB_OUTPUT"
           echo "model_version=$MODEL_VERSION" >> "$GITHUB_OUTPUT"

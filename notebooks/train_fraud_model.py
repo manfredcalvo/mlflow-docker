@@ -189,3 +189,12 @@ loaded_model = mlflow.pyfunc.load_model(f"models:/{MODEL_NAME}/{latest_version}"
 test_predictions = loaded_model.predict(X_test.head(3))
 print("Test predictions:")
 print(test_predictions)
+
+# COMMAND ----------
+
+# Exit with JSON result so `databricks bundle run --output json` captures it
+import json
+dbutils.notebook.exit(json.dumps({
+    "model_name": MODEL_NAME,
+    "model_version": str(latest_version),
+}))
